@@ -375,7 +375,9 @@ class MuseEngine:
     def start(self):
         with self._start_lock:
             if self.proc and self.proc.poll() is None and self.browser:
+                log.info("[CHAT-DBG] engine.start 复用已有浏览器")
                 return
+            log.info("[CHAT-DBG] engine.start 需要启动浏览器")
             env = dict(os.environ)
             env.setdefault("HOME", self.cfg.home_dir)
             env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
@@ -393,13 +395,16 @@ class MuseEngine:
             ]
             # 尝试复用已有健康 CDP
             if not self.proc:
+                log.info("[CHAT-DBG] engine.start 尝试复用已有 CDP")
                 try:
                     v = http_json(self._debug_url(), timeout=1)
                     if v and "webSocketDebuggerUrl" in v:
                         self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                        log.info("[CHAT-DBG] engine.start 复用已有 CDP 成功")
                         return
                 except Exception:
                     pass
+                log.info("[CHAT-DBG] engine.start 未发现可用 CDP，准备启动 Chromium")
 
             # 清理残留锁
             for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
@@ -413,13 +418,15 @@ class MuseEngine:
             os.makedirs(self.cfg.data_dir, exist_ok=True)
             self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
             cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
+            log.info("[CHAT-DBG] engine.start 启动 Chromium 进程")
             self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
                                          env=env, cwd=cwd_dir)
             last = None
-            for _ in range(90):
+            for attempt in range(90):
                 try:
                     v = http_json(self._debug_url(), timeout=2)
                     self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                    log.info("[CHAT-DBG] engine.start Chromium 已就绪（等待 %ds）", attempt)
                     return
                 except Exception as exc:  # noqa: BLE001
                     last = exc
@@ -810,6 +817,7 @@ class MuseEngine:
     def ensure_page(self, cookies: dict, expires: dict | None = None,
                     account_id: str | None = None, target_url: str | None = None):
         """打开 muse 页面；target_url 用于直接进入主聊首页而不是 /thread/new。"""
+        log.info("[CHAT-DBG] ensure_page 进入 account_id=%s target=%s", account_id, target_url)
         resolver = getattr(self, "proxy_resolver", None)
         local = self._ensure_local()
         target_path = ("/" if target_url else "/thread/new").rstrip("/")
@@ -825,9 +833,11 @@ class MuseEngine:
                         and self.page.js("!!document.querySelector('textarea')")
                         and self._wait_ws_ready(self.page, timeout=8.0,
                                                 relaxed=bool(target_url))):
+                    log.info("[CHAT-DBG] ensure_page 复用已有页面 path=%s", path)
                     return self.page
             except Exception:  # noqa: BLE001
                 pass
+        log.info("[CHAT-DBG] ensure_page 关闭旧页面，准备新开")
         self._close_page()
         # 仅当距离上次 HTTP 续签超过 10 分钟时才在主链路调用 /api/session，避免每次切号重复阻塞
         last_map = getattr(self, "_last_http_renew", None)
@@ -836,6 +846,8 @@ class MuseEngine:
             self._last_http_renew = last_map
         now_ts = time.time()
         if not account_id or (now_ts - last_map.get(account_id, 0) > 600):
+            log.info("[CHAT-DBG] ensure_page 需要 HTTP 预续签（距上次 %.0fs）",
+                     now_ts - last_map.get(account_id, 0))
             try:
                 renewed = self.renew_session_http(cookies, expires, wake_vm=True,
                                                   **({"proxy": proxy} if proxy else {}))
@@ -860,13 +872,18 @@ class MuseEngine:
             except Exception as e:
                 log.warning("预续签 /api/session 失败（继续尝试浏览器加载）: %s", e)
 
+        log.info("[CHAT-DBG] ensure_page 新开页面 _open_page proxy=%s", bool(proxy))
         page = self._open_page(proxy=proxy) if proxy else self._open_page()
         self.page = page  # Cleanup must also own pages that never become ready.
         self._ensure_local().proxy_config = proxy
+        log.info("[CHAT-DBG] ensure_page 应用 cookie")
         self._apply_cookies(page, cookies, expires)
+        log.info("[CHAT-DBG] ensure_page 导航到 %s", target_url or "https://muse.ai/thread/new")
         page.send("Page.navigate", {"url": target_url or "https://muse.ai/thread/new"})
+        log.info("[CHAT-DBG] ensure_page 等待页面就绪 _wait_ws_ready")
         if self._wait_ws_ready(page, timeout=self.cfg.login_wait,
                                relaxed=bool(target_url)):
+            log.info("[CHAT-DBG] ensure_page 页面就绪完成")
             self.current_acc_id = account_id
             return page
         try:
@@ -888,15 +905,22 @@ class MuseEngine:
                        account_id: str | None = None):
         """打开账号的主聊页面（muse.ai 首页），而不是隔离的 /thread/new。"""
         t0 = time.monotonic()
+        log.info("[CHAT-DBG] open_main_chat 进入 account_id=%s", account_id)
+        log.info("[CHAT-DBG] open_main_chat -> ensure_page")
         page = self.ensure_page(cookies, expires, account_id=account_id,
                                 target_url=self.cfg.site_url)
+        log.info("[CHAT-DBG] open_main_chat ensure_page 完成 (+%.1fs)",
+                 time.monotonic() - t0)
         try:
             path = str(page.js("location.pathname") or "")
         except Exception:  # noqa: BLE001
             path = ""
+        log.info("[CHAT-DBG] open_main_chat 当前 path=%s", path)
         if path.rstrip("/"):
+            log.info("[CHAT-DBG] open_main_chat 导航到主聊首页")
             page.send("Page.navigate", {"url": self.cfg.site_url})
             t_end = time.time() + 20.0
+            log.info("[CHAT-DBG] open_main_chat 等待页面 textarea 就绪")
             while time.time() < t_end:
                 time.sleep(0.1)
                 try:
@@ -908,7 +932,9 @@ class MuseEngine:
                     break
             else:
                 raise MuseGenerationError("muse.ai 主聊页面加载超时（未出现聊天输入框）")
+            log.info("[CHAT-DBG] open_main_chat textarea 就绪完成")
             self._wait_ws_ready(page, timeout=12.0, relaxed=True)
+            log.info("[CHAT-DBG] open_main_chat WebSocket 就绪")
         t_page = time.monotonic()
         # 主聊历史是异步渲染的，给最近几条消息一点时间上屏。
         t_hist = time.time() + 4.0
@@ -926,6 +952,7 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
         t_bubble = time.monotonic()
+        log.info("[CHAT-DBG] open_main_chat 等待历史媒体渲染（8s 上限）")
         # 历史图片/视频常比文字晚 4~6 秒才渲染；只做轻量 JS 查询，不做 CDP 节点扫描。
         t_media = time.time() + 8.0
         while time.time() < t_media:
@@ -935,6 +962,7 @@ class MuseEngine:
             except Exception:  # noqa: BLE001
                 pass
             time.sleep(0.2)
+        log.info("[CHAT-DBG] open_main_chat 媒体等待完成")
         log.info("主聊打开耗时 %.1fs（页面 %.1fs，气泡 %.1fs，媒体 %.1fs）",
                  time.monotonic() - t0, t_page - t0, t_bubble - t_page,
                  time.monotonic() - t_bubble)
@@ -1997,8 +2025,11 @@ class MuseEngine:
         if not page:
             return []
         t0 = time.monotonic()
+        log.info("[CHAT-DBG] main_chat_history 进入 limit=%s with_media=%s account_id=%s",
+                 limit, with_media, account_id)
         capped_limit = max(1, min(int(limit), 100))
         items: list[dict] = []
+        log.info("[CHAT-DBG] main_chat_history 执行气泡映射 JS")
         try:
             raw = page.js(self._HISTORY_MAPPED_JS % capped_limit)
             data = json.loads(raw) if raw else None
@@ -2024,6 +2055,7 @@ class MuseEngine:
             log.info("主聊历史读取耗时 %.1fs（仅文字，%s 条）",
                      time.monotonic() - t0, len(items))
             return items
+        log.info("[CHAT-DBG] main_chat_history 文字 %d 条，开始收集媒体", len(items))
         wanted = []
         # 从最新消息往前取，避免名额被更早的历史图片占满。
         for index in range(len(items) - 1, -1, -1):
@@ -2047,19 +2079,25 @@ class MuseEngine:
             log.info("主聊历史读取耗时 %.1fs（无媒体，%s 条）",
                      time.monotonic() - t0, len(items))
             return items
+        log.info("[CHAT-DBG] main_chat_history 待处理媒体 %s 个，开始逐个取回", len(wanted))
         loaded = []
         hits = 0
-        for w in wanted:
+        for n, w in enumerate(wanted, 1):
             hint = self._history_media_hint(
                 account_id, w["text_hash"], w["ordinal"], w["kind"])
+            log.info("[CHAT-DBG] 媒体 %d/%d kind=%s hint=%s 检查缓存",
+                     n, len(wanted), w["kind"], hint)
             cached = self._cached_history_media(hint, w["kind"])
             if cached:
                 entry = {"i": w["i"], "kind": w["kind"], "src": w["src"]}
                 entry.update(cached)
                 loaded.append(entry)
                 hits += 1
+                log.info("[CHAT-DBG] 媒体 %d/%d 缓存命中", n, len(wanted))
                 continue
+            log.info("[CHAT-DBG] 媒体 %d/%d 缓存未命中，开始下载", n, len(wanted))
             saved = self._persist_history_media(w["src"], w["kind"], name_hint=hint)
+            log.info("[CHAT-DBG] 媒体 %d/%d 下载完成 saved=%s", n, len(wanted), bool(saved))
             if not saved and w["src"].startswith(("http://", "https://")):
                 # 页面里 fetch 被 CORS 拦住时，服务端按账号代理下载后落盘。
                 try:

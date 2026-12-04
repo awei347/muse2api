@@ -2546,6 +2546,7 @@ let chatAccountId = 'default';
 const CHAT_FILE_MAX = 40 * 1024 * 1024;
 const CHAT_TOTAL_MAX = 100 * 1024 * 1024;
 const CHAT_REPLY_TIMEOUT_MS = 10 * 60 * 1000;
+const CHAT_OPEN_TIMEOUT_MS = 3 * 60 * 1000;
 
 function setChatLoading(on){
   const mask = $('chatLoading');
@@ -2585,6 +2586,7 @@ function prepareChatForAccount(){
 }
 
 function loadChatHistory(){
+  console.log('[CHAT-DBG] 点击「加载历史聊天」accountId=' + chatAccountId);
   if (chatAccountId === 'default') { toast('请先在左侧选择具体账号', 'warn'); return; }
   openChat();
 }
@@ -2734,7 +2736,8 @@ $('chatInput').addEventListener('paste', e => {
 });
 
 async function openChat(){
-  if (chatBusy) return;
+  if (chatBusy) { console.log('[CHAT-DBG] openChat 忙，忽略重复点击'); return; }
+  console.log('[CHAT-DBG] openChat 开始 accountId=' + chatAccountId);
   chatBusy = true;
   setChatLoading(true);
   chatFiles = [];
@@ -2743,11 +2746,17 @@ async function openChat(){
   $('chatSend').disabled = true;
   $('chatLoadHistory').disabled = true;
   $('chatStatus').textContent = '正在读取主聊记录…';
+  const controller = new AbortController();
+  let timedOut = false;
+  const openTimer =   setTimeout(() => { timedOut = true; controller.abort(); },
+    CHAT_OPEN_TIMEOUT_MS);
+  console.log('[CHAT-DBG] openChat 发起 /admin/chat/open 请求');
   try {
     const d = await api('/admin/chat/open', {
-      method: 'POST',
+      method: 'POST', signal: controller.signal,
       body: JSON.stringify({account_id: chatAccountId, limit: 20})
     });
+    console.log('[CHAT-DBG] openChat 收到响应 messages=' + (d.messages || []).length);
     renderChatHistory(d.messages);
     chatAccountId = d.account.id;
     document.querySelectorAll('#chatAccounts .chat-account-item').forEach(el => {
@@ -2761,11 +2770,18 @@ async function openChat(){
     $('chatLoadHistory').disabled = false;
     $('chatInput').focus();
   } catch (e) {
+    const reason = timedOut
+      ? '读取主聊超时（3分钟），请查看服务端「主聊打开阶段」日志'
+      : e.message;
+    console.log('[CHAT-DBG] openChat 失败 timedOut=' + timedOut + ' reason=' + reason);
     renderChatHistory([]);
     $('chatStatus').textContent = '';
+    $('chatInput').disabled = false;
+    $('chatSend').disabled = false;
     $('chatLoadHistory').disabled = false;
-    toast('读取主聊失败：' + e.message, 'bad');
+    toast('读取主聊失败：' + reason, 'bad');
   } finally {
+    clearTimeout(openTimer);
     setChatLoading(false);
     chatBusy = false;
   }

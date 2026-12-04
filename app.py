@@ -405,8 +405,10 @@ engine.cookie_sink = _persist_session_cookies
 def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -> dict | None:
     """调用 /api/session 续签账号 cookie 并写回 store，返回最新账号 dict。
     近期（10分钟内）已续签且状态正常的账号直接复用，避免每次请求阻塞 2~3 秒 HTTP 往返。"""
+    log.info("[CHAT-DBG] _renew_and_persist 进入 acc_id=%s force=%s", acc_id, force)
     acc = store.get_account(acc_id)
     if not acc or not acc.get("cookies"):
+        log.info("[CHAT-DBG] _renew_and_persist 账号无 cookie，直接返回")
         return acc
     now = time.time()
     last_sync = max(
@@ -415,11 +417,15 @@ def _renew_and_persist(acc_id: str, wake_vm: bool = True, force: bool = False) -
         int(engine._last_http_renew.get(acc_id, 0)),
     )
     if not force and acc.get("ok") is True and (now - last_sync) < 600:
+        log.info("[CHAT-DBG] _renew_and_persist 命中最近续签缓存，跳过 HTTP (+%.0fs)",
+                 now - last_sync)
         engine._last_http_renew[acc_id] = last_sync
         return acc
+    log.info("[CHAT-DBG] _renew_and_persist 调用 renew_session_http ...")
     try:
         res = engine.renew_session_http(acc["cookies"], acc.get("cookies_exp"), wake_vm=wake_vm,
                                         **({"proxy": _account_proxy(acc)} if _account_proxy(acc) else {}))
+        log.info("[CHAT-DBG] _renew_and_persist renew_session_http 返回")
         engine._last_http_renew[acc_id] = now
         if res.get("cookies"):
             store.update_account(acc_id, cookies=res["cookies"],
@@ -581,9 +587,12 @@ class AdminChatSendReq(BaseModel):
 
 def _admin_chat_account(account_id: str | None) -> dict:
     """自动模式挑空闲账号；指定账号时严格使用用户选中的那个。"""
+    log.info("[CHAT-DBG] _admin_chat_account 进入 account_id=%s", account_id)
     try:
         if not account_id or account_id == "auto":
+            log.info("[CHAT-DBG] 自动挑选空闲账号 ACCOUNT_POOL.acquire(rotate=True)")
             return ACCOUNT_POOL.acquire(rotate=True, timeout=30)
+        log.info("[CHAT-DBG] 租借指定账号 ACCOUNT_POOL.acquire(%s)", account_id)
         return ACCOUNT_POOL.acquire(account_id=account_id, timeout=30)
     except (MuseAuthError, MuseGenerationError) as exc:
         raise HTTPException(409, str(exc)) from None
@@ -2248,29 +2257,62 @@ def admin_status(_=Depends(auth)):
 @app.post("/admin/chat/open")
 async def admin_chat_open(req: AdminChatOpenReq, _=Depends(auth)):
     """选择账号后打开其主聊，返回最近几条消息。"""
+    log.info("[CHAT-DBG] 收到 /admin/chat/open 请求 account_id=%s limit=%s",
+             req.account_id, req.limit)
+
     def run():
         leased = None
         slot_acquired = False
+        t0 = time.monotonic()
+
+        def step(name: str):
+            log.info("[CHAT-DBG] -> %s (+%.1fs)", name, time.monotonic() - t0)
+
         try:
+            step("等待生成槽位 GEN_LOCK.acquire(timeout=30)")
             slot_acquired = GEN_LOCK.acquire(timeout=30)
             if not slot_acquired:
                 raise HTTPException(429, "等待生成槽位超时，请稍后再试")
+            step("获取账号 ACCOUNT_POOL.acquire")
             leased = _admin_chat_account(req.account_id)
+            log.info("[CHAT-DBG] 账号已租借 id=%s (+%.1fs)",
+                     leased["id"], time.monotonic() - t0)
+            step("绑定账号代理")
             _bind_account_proxy(store.get_account(leased["id"]) or {})
+            step("会话续签 _renew_and_persist")
             refreshed = _renew_and_persist(leased["id"], wake_vm=True)
+            log.info("[CHAT-DBG] 会话续签完成 refreshed=%s (+%.1fs)",
+                     bool(refreshed), time.monotonic() - t0)
             source = refreshed or leased
+            step("启动浏览器 engine.start")
             engine.start()
+            step("打开主聊页面 engine.open_main_chat")
             engine.open_main_chat(source["cookies"], source.get("cookies_exp"),
                                   account_id=leased["id"])
+            step("读取历史 engine.main_chat_history")
+            messages = engine.main_chat_history(req.limit, with_media=True,
+                                                account_id=leased["id"])
+            log.info("[CHAT-DBG] 历史读取完成 messages=%d (+%.1fs)",
+                     len(messages), time.monotonic() - t0)
+            step("获取页面路径")
+            path = _admin_chat_page_path()
+            log.info("[CHAT-DBG] 请求处理完成 (+%.1fs)", time.monotonic() - t0)
             return {"account": _admin_chat_account_view(leased),
-                    "messages": engine.main_chat_history(req.limit, with_media=True,
-                                                         account_id=leased["id"]),
-                    "path": _admin_chat_page_path()}
-        except HTTPException:
+                    "messages": messages,
+                    "path": path}
+        except HTTPException as exc:
+            log.warning("[CHAT-DBG] HTTPException %s: %s (+%.1fs)",
+                        exc.status_code, exc.detail, time.monotonic() - t0)
             raise
         except (MuseAuthError, MuseGenerationError) as exc:
+            log.warning("[CHAT-DBG] 业务异常 %s: %s (+%.1fs)",
+                        type(exc).__name__, exc, time.monotonic() - t0)
             raise HTTPException(502, str(exc)) from None
+        except Exception as exc:  # noqa: BLE001
+            log.exception("[CHAT-DBG] 未知异常 (+%.1fs)", time.monotonic() - t0)
+            raise
         finally:
+            step("清理资源")
             try:
                 if leased:
                     ACCOUNT_POOL.release(leased["id"])
@@ -2283,6 +2325,7 @@ async def admin_chat_open(req: AdminChatOpenReq, _=Depends(auth)):
                 finally:
                     if slot_acquired:
                         GEN_LOCK.release()
+            log.info("[CHAT-DBG] 清理完成 (+%.1fs)", time.monotonic() - t0)
 
     return await asyncio.to_thread(run)
 
