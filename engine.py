@@ -1204,9 +1204,14 @@ class MuseEngine:
         var label = /^(?:send(?:\s+message)?|发送(?:消息)?|發送(?:訊息)?|傳送(?:訊息)?|送出)$/i;
         var testId = /^(?:hatch-composer-send-button|composer-send-button|send-button)$/i;
         function isSend(b){
+            // Muse 新版发送按钮：data-pel-click="chat_send_message"，
+            // 位于 [data-hatch-composer-action="send"] 槽内，aria-label="发送"。
+            if (!visible(b)) return false;
+            if ((b.getAttribute('data-pel-click') || '') === 'chat_send_message') return true;
+            if (b.closest('[data-hatch-composer-action="send"]')) return true;
             // The Send button itself uses the bg-chat-user-bubble color class.
             // Exclude message containers, not buttons carrying that color token.
-            if (!visible(b) || b.closest('aside,nav,[role="navigation"],'
+            if (b.closest('aside,nav,[role="navigation"],'
                 + 'div[class*="chat-user-bubble"],div[class*="group/msg"],'
                 + 'div[class*="hatch-chat-groupable-bubble"]')) return false;
             return label.test((b.getAttribute('aria-label') || '').trim())
@@ -1267,8 +1272,12 @@ class MuseEngine:
                             "button": "left", "clickCount": 1})
         time.sleep(0.1)
 
-        # 触发 React 18 原型 setter 以及 input/change 事件以同步发送按钮状态
-        # （对于 DeepSeek/Codex 等 100KB+ 超长上下文，直接走原型 setter 仅需 <1s，避免 Input.insertText 逐字注入卡死）
+        # 真实键盘输入，确保 React state 同步、发送按钮 aria-disabled 解除。
+        # 原型 setter 改的只是 DOM value，React 感知不到 → 按钮一直 aria-disabled=true → 发不出去。
+        # 超长上下文（100KB+）才退回原型 setter，避免 Input.insertText 逐字注入卡死。
+        if len(prompt) <= 20000:
+            self.page.send("Input.insertText", {"text": prompt})
+            time.sleep(0.15)
         _SETTER_JS = (
             "(function(t){var ta=document.querySelector('textarea');"
             "if(!ta) return 0;"
@@ -1279,11 +1288,16 @@ class MuseEngine:
             "ta.dispatchEvent(new Event('change',{bubbles:true}));"
             "return (ta.value||'').length;})(%s)")
         val_len = self.page.js(_SETTER_JS % json.dumps(prompt)) or 0
-        if not val_len and len(prompt) < 500:
+        if not val_len:
             self.page.send("Input.insertText", {"text": prompt})
             self.page.js(_SETTER_JS % json.dumps(prompt))
 
         # 等待发送按钮就绪并点击
+        try:
+            state = self.page.js(self._SEND_STATE_JS)
+            log.info("[CHAT-SEND] 发送前输入框状态 %s", state)
+        except Exception:  # noqa: BLE001
+            pass
         clicked = "no-button"
         t_deadline = time.time() + 3.0
         while time.time() < t_deadline:
@@ -1292,11 +1306,18 @@ class MuseEngine:
                 clicked = "clicked"
                 break
             time.sleep(0.08)
+        log.info("[CHAT-SEND] 点击发送按钮循环结束 result=%s", clicked)
 
         if clicked != "clicked":
-            # 兜底：Ctrl+Enter 或普通 Enter
-            for combo in ({"modifiers": 1}, {}):
-                for t in ("keyDown", "char", "keyUp"):
+            # 兜底：聚焦输入框后按一次回车，必须发出去。
+            # 用 rawKeyDown + char + keyUp 三次事件，编辑器/React 才会当作真实回车。
+            try:
+                self.page.js("(function(){var t=document.querySelector('textarea');"
+                             "if(t){t.focus();t.setSelectionRange(t.value.length,t.value.length);}})()")
+            except Exception:  # noqa: BLE001
+                pass
+            for combo in ({}, {"modifiers": 2}):
+                for t in ("rawKeyDown", "char", "keyUp"):
                     params = {"type": t, "key": "Enter", "code": "Enter",
                               "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13,
                               "modifiers": combo.get("modifiers", 0)}
@@ -1304,13 +1325,16 @@ class MuseEngine:
                         params["text"] = "\r"
                         params["unmodifiedText"] = "\r"
                     self.page.send("Input.dispatchKeyEvent", params)
-                time.sleep(1.0)
+                time.sleep(0.6)
                 try:
-                    if self.page.js("!(document.querySelector('textarea')||{value:''}).value"):
+                    if not (self.page.js("(document.querySelector('textarea')||{value:''}).value") or ""):
                         clicked = "enter-sent"
+                        log.info("[CHAT-SEND] 回车兜底成功：输入框已清空（combo=%s）", combo)
                         break
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
+            if clicked != "enter-sent":
+                log.warning("[CHAT-SEND] 回车兜底后输入框仍有内容，消息可能未提交")
         time.sleep(0.3)
         return clicked
 
