@@ -1227,6 +1227,32 @@ class MuseEngine:
         }
         return null;
     })()"""
+    _COMPOSER_DEBUG_JS = r"""(function(){
+      function vis(e){return e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';}
+      var out={textarea:[],buttons:[],actionSlots:[]};
+      document.querySelectorAll('textarea').forEach(function(t,i){
+        out.textarea.push({i:i,len:(t.value||'').length,vis:vis(t),
+          placeholder:t.getAttribute('placeholder')||''});
+      });
+      document.querySelectorAll('[data-hatch-composer-action]').forEach(function(s){
+        out.actionSlots.push({action:s.getAttribute('data-hatch-composer-action'),vis:vis(s)});
+      });
+      document.querySelectorAll('button,[role="button"]').forEach(function(b){
+        var aria=(b.getAttribute('aria-label')||'').trim();
+        var pel=b.getAttribute('data-pel-click')||'';
+        var tid=b.getAttribute('data-testid')||'';
+        var slot=b.closest('[data-hatch-composer-action]');
+        var txt=(b.innerText||'').trim().slice(0,30);
+        // 只记录可能与发送相关的按钮
+        if(!pel && !slot && !/send|发送|送出/i.test(aria+txt+tid)) return;
+        out.buttons.push({aria:aria,pel:pel,tid:tid,txt:txt,
+          slot:slot?slot.getAttribute('data-hatch-composer-action'):'',
+          vis:vis(b),disabled:!!b.disabled,
+          ariaDisabled:b.getAttribute('aria-disabled'),
+          hasSvg:!!b.querySelector('svg')});
+      });
+      return JSON.stringify(out);
+    })()"""
     _SEND_DISABLED_JS = (
         "b.disabled || b.matches(':disabled')"
         " || b.getAttribute('aria-disabled') === 'true' || b.closest('[inert]')"
@@ -1243,6 +1269,21 @@ class MuseEngine:
         "if(" + _SEND_DISABLED_JS + ")return 'disabled';"
         "b.click();return 'clicked';})()"
     )
+    # 兜底：直接按 data-pel-click 定位发送按钮并点击，忽略可能过期的 aria-disabled。
+    # 输入框已有文字时才应触发，避免空提交。
+    _FORCE_CLICK_SEND_JS = r"""(function(){
+      var ta=document.querySelector('textarea');
+      if(!ta||!(ta.value||'').trim())return 'empty';
+      var b=document.querySelector('button[data-pel-click="chat_send_message"]');
+      if(!b){
+        var slot=document.querySelector('[data-hatch-composer-action="send"]');
+        b=slot?slot.querySelector('button,[role="button"]'):null;
+      }
+      if(!b)return 'no-button';
+      if(b.disabled)return 'disabled';
+      b.click();
+      return 'clicked';
+    })()"""
 
     def _send(self, prompt: str):
         # 1. 确保 textarea 滚动到视口中央并获得真实焦点
@@ -1305,6 +1346,8 @@ class MuseEngine:
         try:
             state = self.page.js(self._SEND_STATE_JS)
             log.info("[CHAT-SEND] 发送前输入框状态 %s", state)
+            dbg = self.page.js(self._COMPOSER_DEBUG_JS)
+            log.info("[CHAT-SEND] Composer DOM 诊断 %s", dbg)
         except Exception:  # noqa: BLE001
             pass
         clicked = "no-button"
@@ -1314,6 +1357,16 @@ class MuseEngine:
             if res == "clicked":
                 clicked = "clicked"
                 break
+            # 标准路径拿不到按钮/一直 disabled 时，按 data-pel-click 直接点。
+            if res in ("no-button", "disabled"):
+                try:
+                    forced = str(self.page.js(self._FORCE_CLICK_SEND_JS))
+                    if forced == "clicked":
+                        clicked = "clicked"
+                        log.info("[CHAT-SEND] 强制点击发送按钮成功（data-pel-click）")
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
             time.sleep(0.08)
         log.info("[CHAT-SEND] 点击发送按钮循环结束 result=%s", clicked)
 
