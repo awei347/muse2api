@@ -188,16 +188,27 @@ class AccountPoolManager:
     def __init__(self, store_instance):
         self.store = store_instance
         self.busy_accounts: set[str] = set()
+        # account_id -> {stop: Event|None, kind: str, at: float}，用于管理端强制抢占。
+        self.busy_handles: dict[str, dict] = {}
         self.cond = threading.Condition()
+
+    def _register(self, account_id: str, stop_event, kind: str):
+        self.busy_accounts.add(account_id)
+        self.busy_handles[account_id] = {
+            "stop": stop_event, "kind": kind, "at": time.monotonic(),
+        }
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float | None = 60.0, record_use: bool = True) -> dict:
+                timeout: float | None = 60.0, record_use: bool = True,
+                stop_event=None, kind: str = "task") -> dict:
         deadline = None if timeout is None else time.monotonic() + timeout
         with self.cond:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
+                    log.warning("账号池等待超时，busy_accounts=%s（占用者未释放）",
+                                sorted(self.busy_accounts))
                     raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
 
                 if account_id:
@@ -205,7 +216,7 @@ class AccountPoolManager:
                     if not acc or not acc.get("enabled", True):
                         raise MuseAuthError(f"指定账号 {account_id} 不存在或已禁用")
                     if account_id not in self.busy_accounts:
-                        self.busy_accounts.add(account_id)
+                        self._register(account_id, stop_event, kind)
                         return acc
                 else:
                     pref = preferred_id if preferred_id not in self.busy_accounts else None
@@ -217,7 +228,7 @@ class AccountPoolManager:
                         record_use=record_use,
                     )
                     if acc:
-                        self.busy_accounts.add(acc["id"])
+                        self._register(acc["id"], stop_event, kind)
                         return acc
 
                 live = [a for a in self.store.accounts if a.get("enabled", True) and a.get("cookies")]
@@ -231,7 +242,42 @@ class AccountPoolManager:
             return
         with self.cond:
             self.busy_accounts.discard(account_id)
+            self.busy_handles.pop(account_id, None)
             self.cond.notify_all()
+
+    def force_release(self, account_id: str | None, wait: float = 8.0) -> bool:
+        """管理端抢占：通知占用者停止，等待其自行释放；超时直接清除 busy 标记。
+
+        只操作账号池，不碰 GEN_LOCK——并发槽位必须由占用者自己按 finally 顺序释放。
+        """
+        if not account_id:
+            return False
+        with self.cond:
+            handle = self.busy_handles.get(account_id)
+            if not handle and account_id not in self.busy_accounts:
+                return False
+        if handle:
+            held = time.monotonic() - handle.get("at", 0)
+            log.info("[账号抢占] 账号 %s 被 %s 占用 %.1fs，通知停止",
+                     account_id, handle.get("kind") or "task", held)
+            stop = handle.get("stop")
+            if stop is not None:
+                stop.set()
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            with self.cond:
+                if account_id not in self.busy_accounts:
+                    log.info("[账号抢占] 账号 %s 已由占用者释放", account_id)
+                    return True
+            time.sleep(0.1)
+        with self.cond:
+            if account_id in self.busy_accounts:
+                log.warning("[账号抢占] 账号 %s 等待 %.1fs 未释放，强制清除 busy 标记",
+                            account_id, wait)
+                self.busy_accounts.discard(account_id)
+                self.busy_handles.pop(account_id, None)
+                self.cond.notify_all()
+        return True
 
 
 GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
@@ -476,7 +522,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         ACCOUNT_POOL.release(leased_id)
                         leased_id = None
                     try:
-                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout)
+                        alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=timeout,
+                                                   stop_event=stop_event, kind="chat")
                     except Exception:
                         break
                     if not alt or alt["id"] == cur_id:
@@ -489,7 +536,8 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                     cur_exp = alt.get("cookies_exp")
                     log.info("【对话自动切号】切换到备用账号 %s (%s) 重试...", alt.get("label"), cur_id)
                 elif cur_id:
-                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout)
+                    ACCOUNT_POOL.acquire(account_id=cur_id, timeout=timeout,
+                                         stop_event=stop_event, kind="chat")
                     leased_id = cur_id
 
                 yielded = False
@@ -585,15 +633,17 @@ class AdminChatSendReq(BaseModel):
         return self
 
 
-def _admin_chat_account(account_id: str | None) -> dict:
+def _admin_chat_account(account_id: str | None, stop_event=None) -> dict:
     """自动模式挑空闲账号；指定账号时严格使用用户选中的那个。"""
     log.info("[CHAT-DBG] _admin_chat_account 进入 account_id=%s", account_id)
     try:
         if not account_id or account_id == "auto":
             log.info("[CHAT-DBG] 自动挑选空闲账号 ACCOUNT_POOL.acquire(rotate=True)")
-            return ACCOUNT_POOL.acquire(rotate=True, timeout=30)
+            return ACCOUNT_POOL.acquire(rotate=True, timeout=30,
+                                        stop_event=stop_event, kind="admin-chat")
         log.info("[CHAT-DBG] 租借指定账号 ACCOUNT_POOL.acquire(%s)", account_id)
-        return ACCOUNT_POOL.acquire(account_id=account_id, timeout=30)
+        return ACCOUNT_POOL.acquire(account_id=account_id, timeout=30,
+                                    stop_event=stop_event, kind="admin-chat")
     except (MuseAuthError, MuseGenerationError) as exc:
         raise HTTPException(409, str(exc)) from None
 
@@ -624,7 +674,7 @@ def admin_chat_stream(account_id: str | None, message: str, timeout: int, limit:
             if not slot_acquired:
                 q.put(("error", HTTPException(429, "等待生成槽位超时，请稍后再试")))
                 return
-            leased = _admin_chat_account(account_id)
+            leased = _admin_chat_account(account_id, stop_event=stop_event)
             _bind_account_proxy(store.get_account(leased["id"]) or {})
             refreshed = _renew_and_persist(leased["id"], wake_vm=True)
             source = refreshed or leased
@@ -1319,7 +1369,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None, on_account=None, on_queue=None, on_error=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None, on_error=None,
+                    stop_event: threading.Event | None = None) -> tuple[dict, str | None]:
     if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
         raise MuseGenerationError("没有可用的生成账号，请检查账号池")
     queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
@@ -1340,7 +1391,8 @@ def _run_generation(prompt: str, kind: str, timeout: int,
                                       on_progress, reference_image, reference_images,
                                       on_acquired=on_acquired, on_account=on_account,
                                       on_queue=on_queue, on_error=on_error,
-                                      queued=queued, queue_timeout=queue_timeout)
+                                      queued=queued, queue_timeout=queue_timeout,
+                                      stop_event=stop_event)
     finally:
         GEN_LOCK.release()
 
@@ -1437,7 +1489,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
         remaining = max(0.001, queue_timeout - queued) if queue_timeout else None
         t0 = time.monotonic()
         try:
-            return ACCOUNT_POOL.acquire(timeout=remaining, **kwargs)
+            return ACCOUNT_POOL.acquire(timeout=remaining, stop_event=stop_event,
+                                        kind="generate", **kwargs)
         finally:
             waited = time.monotonic() - t0
             queued += waited
@@ -1653,6 +1706,7 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
 
     def worker():
         timing = TaskTiming(store, tid)
+        stop_event = threading.Event()
         def _on_acquired():
             timing.acquired()
             store.update_task(tid, progress=5)
@@ -1662,7 +1716,8 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
                 on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error,
+                stop_event=stop_event)
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -1834,6 +1889,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 
     def worker():
         timing = TaskTiming(store, task["id"])
+        stop_event = threading.Event()
         def _on_acquired():
             timing.acquired()
             store.update_task(task["id"], progress=15)
@@ -1842,7 +1898,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
                                           reference_images=ref_images, on_acquired=_on_acquired, on_account=timing.account,
-                on_queue=timing.queued, on_error=timing.error)
+                on_queue=timing.queued, on_error=timing.error, stop_event=stop_event)
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
                               **timing.finish(),
@@ -2262,6 +2318,7 @@ async def admin_chat_open(req: AdminChatOpenReq, _=Depends(auth)):
 
     def run():
         leased = None
+        pool_leased = False
         slot_acquired = False
         t0 = time.monotonic()
 
@@ -2269,14 +2326,32 @@ async def admin_chat_open(req: AdminChatOpenReq, _=Depends(auth)):
             log.info("[CHAT-DBG] -> %s (+%.1fs)", name, time.monotonic() - t0)
 
         try:
+            # 管理端读取聊天记录优先级最高：先停掉占用该账号的后继任务，
+            # 使其尽快释放 GEN_LOCK，避免这里排队 30 秒。
+            if req.account_id and req.account_id != "auto":
+                step("检查并强制停止占用该账号的任务")
+                ACCOUNT_POOL.force_release(req.account_id, wait=6.0)
             step("等待生成槽位 GEN_LOCK.acquire(timeout=30)")
             slot_acquired = GEN_LOCK.acquire(timeout=30)
             if not slot_acquired:
                 raise HTTPException(429, "等待生成槽位超时，请稍后再试")
-            step("获取账号 ACCOUNT_POOL.acquire")
-            leased = _admin_chat_account(req.account_id)
-            log.info("[CHAT-DBG] 账号已租借 id=%s (+%.1fs)",
-                     leased["id"], time.monotonic() - t0)
+            # 读历史是只读操作，不租借账号池；避免被残留 busy 标记阻塞 30 秒。
+            # GEN_LOCK 已保证 engine 页面操作串行化，不会与生成/聊天并发冲突。
+            if req.account_id and req.account_id != "auto":
+                step("读取账号信息（只读，不占用账号池）")
+                leased = store.get_account(req.account_id)
+                if not leased:
+                    raise HTTPException(404, "账号不存在")
+                if not leased.get("enabled", True):
+                    raise HTTPException(409, "账号已禁用")
+                log.info("[CHAT-DBG] 账号已读取（只读）id=%s (+%.1fs)",
+                         leased["id"], time.monotonic() - t0)
+            else:
+                step("自动挑选空闲账号 ACCOUNT_POOL.acquire")
+                leased = _admin_chat_account(req.account_id)
+                pool_leased = True
+                log.info("[CHAT-DBG] 自动账号已租借 id=%s (+%.1fs)",
+                         leased["id"], time.monotonic() - t0)
             step("绑定账号代理")
             _bind_account_proxy(store.get_account(leased["id"]) or {})
             step("会话续签 _renew_and_persist")
@@ -2314,7 +2389,7 @@ async def admin_chat_open(req: AdminChatOpenReq, _=Depends(auth)):
         finally:
             step("清理资源")
             try:
-                if leased:
+                if leased and pool_leased:
                     ACCOUNT_POOL.release(leased["id"])
                 engine.close_current_page()
             except Exception as exc:  # noqa: BLE001
@@ -2958,8 +3033,10 @@ def _warmup_browser_sync():
     if not GEN_LOCK.acquire(blocking=False):
         return
     acc = None
+    warmup_stop = threading.Event()
     try:
-        acc = ACCOUNT_POOL.acquire(rotate=False, timeout=0.1, record_use=False)
+        acc = ACCOUNT_POOL.acquire(rotate=False, timeout=0.1, record_use=False,
+                                   kind="warmup", stop_event=warmup_stop)
         log.info("【浏览器预热】正在后台预热账号 %s (%s) 的热备标签页...", acc.get("label"), acc["id"])
         _bind_account_proxy(acc)
         refreshed = _renew_and_persist(acc["id"], wake_vm=True, force=False) or acc
