@@ -240,6 +240,9 @@
   .chat-msg.system{align-self:center;color:var(--muted);font-size:12px;background:transparent;border:0;padding:4px}
   .chat-msg img,.chat-msg video{display:block;max-width:100%;max-height:280px;border-radius:8px;margin-top:8px;background:var(--bg2)}
   .chat-msg .chat-media-note{display:block;margin-top:6px;color:var(--muted);font-size:11.5px}
+  .chat-msg .chat-media-link{display:block;margin-top:6px;color:inherit;opacity:.85;font-size:11px;
+    word-break:break-all;text-decoration:underline;cursor:pointer}
+  .chat-msg .chat-media-link:hover{opacity:1}
   .chat-status-row{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .chat-status-row button{flex:0 0 auto}
   .chat-composer{display:flex;gap:10px;align-items:flex-end}
@@ -2639,24 +2642,47 @@ function chatBubble(role, text){
   return d;
 }
 
+function fullChatMediaUrl(m){
+  const src = String((m && m.src) || '');
+  if (/^https?:\/\//i.test(src)) return src;
+  const url = String((m && (m.url || m.dataUrl)) || '');
+  if (/^https?:\/\//i.test(url)) return url;
+  if (url.indexOf('/') === 0) return location.origin + url;
+  return url || src;
+}
+
 function appendChatMedia(el, media){
   const seen = new Set();
   (Array.isArray(media) ? media : []).forEach(m => {
-    const key = m ? (m.dataUrl || m.url || m.src || '') : '';
+    if (!m) return;
+    const key = m.dataUrl || m.url || m.src || '';
     if (key && seen.has(key)) return;
     if (key) seen.add(key);
-    if (m && (m.dataUrl || m.url)) {
-      const node = document.createElement(m.kind === 'video' ? 'video' : 'img');
+    const isVideo = m.kind === 'video';
+    if (m.dataUrl || m.url) {
+      const node = document.createElement(isVideo ? 'video' : 'img');
       node.src = m.dataUrl || m.url;
-      if (m.kind === 'video') { node.controls = true; node.preload = 'metadata'; }
+      if (isVideo) { node.controls = true; node.preload = 'metadata'; }
       else node.alt = 'muse 图片';
       el.appendChild(node);
     } else {
       const note = document.createElement('span');
       note.className = 'chat-media-note';
-      note.textContent = (m && m.kind === 'video' ? '视频' : '图片')
-        + (m && m.tooLarge ? '（过大，未回显）' : '（未能回显）');
+      note.textContent = (isVideo ? '视频' : '图片')
+        + (m.tooLarge ? '（过大，未回显）' : '（未能回显）');
       el.appendChild(note);
+    }
+    if (isVideo) {
+      const href = fullChatMediaUrl(m);
+      if (href) {
+        const link = document.createElement('a');
+        link.className = 'chat-media-link';
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = href;
+        el.appendChild(link);
+      }
     }
   });
 }
