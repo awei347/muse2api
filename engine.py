@@ -1275,22 +1275,31 @@ class MuseEngine:
         # 真实键盘输入，确保 React state 同步、发送按钮 aria-disabled 解除。
         # 原型 setter 改的只是 DOM value，React 感知不到 → 按钮一直 aria-disabled=true → 发不出去。
         # 超长上下文（100KB+）才退回原型 setter，避免 Input.insertText 逐字注入卡死。
+        # 关键：真实键盘输入直接写进 React state，按钮 aria-disabled 才会解除。
+        # 不要再用原型 setter 覆盖同一段文字——insertText 已更新 React 的 value tracker，
+        # setter 写入相同值时 React 认为无变化，input 事件被吞掉，state 反而停在空值。
+        _STATE_LEN_JS = "(function(){var t=document.querySelector('textarea');return t?(t.value||'').length:0;})()"
         if len(prompt) <= 20000:
             self.page.send("Input.insertText", {"text": prompt})
-            time.sleep(0.15)
-        _SETTER_JS = (
-            "(function(t){var ta=document.querySelector('textarea');"
-            "if(!ta) return 0;"
-            "ta.focus();"
-            "var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;"
-            "s.call(ta,t);"
-            "ta.dispatchEvent(new Event('input',{bubbles:true}));"
-            "ta.dispatchEvent(new Event('change',{bubbles:true}));"
-            "return (ta.value||'').length;})(%s)")
-        val_len = self.page.js(_SETTER_JS % json.dumps(prompt)) or 0
-        if not val_len:
-            self.page.send("Input.insertText", {"text": prompt})
-            self.page.js(_SETTER_JS % json.dumps(prompt))
+            time.sleep(0.2)
+            val_len = int(self.page.js(_STATE_LEN_JS) or 0)
+        else:
+            val_len = 0
+        if val_len != len(prompt):
+            # insertText 未生效（焦点/长度问题）才退回原型 setter + 真实 input 事件。
+            _SETTER_JS = (
+                "(function(t){var ta=document.querySelector('textarea');"
+                "if(!ta) return 0;"
+                "ta.focus();"
+                "var s=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;"
+                "s.call(ta,t);"
+                "ta.dispatchEvent(new Event('input',{bubbles:true}));"
+                "ta.dispatchEvent(new Event('change',{bubbles:true}));"
+                "return (ta.value||'').length;})(%s)")
+            val_len = self.page.js(_SETTER_JS % json.dumps(prompt)) or 0
+            log.info("[CHAT-SEND] insertText 未完全生效，已退回原型 setter（长度 %s/%s）",
+                     val_len, len(prompt))
+        log.info("[CHAT-SEND] 输入框文本长度=%s（期望 %s）", val_len, len(prompt))
 
         # 等待发送按钮就绪并点击
         try:
