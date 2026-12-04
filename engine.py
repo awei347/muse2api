@@ -963,6 +963,13 @@ class MuseEngine:
                 pass
             time.sleep(0.2)
         log.info("[CHAT-DBG] open_main_chat 媒体等待完成")
+        try:
+            vstat = page.js("(function(){var c=document.querySelectorAll('[data-testid*=\"video\"],[data-testid*=\"Video\"]');"
+                            "var v=0;c.forEach(function(x){if(x.querySelector('video'))v++;});"
+                            "return JSON.stringify({containers:c.length,withVideo:v});})()")
+            log.info("[CHAT-DBG] 视频容器诊断 %s", vstat)
+        except Exception:  # noqa: BLE001
+            pass
         log.info("主聊打开耗时 %.1fs（页面 %.1fs，气泡 %.1fs，媒体 %.1fs）",
                  time.monotonic() - t0, t_page - t0, t_bubble - t_page,
                  time.monotonic() - t_bubble)
@@ -1687,14 +1694,25 @@ class MuseEngine:
     )
     _HISTORY_MEDIA_PRESENCE_JS = r"""(function(){
       var els=document.querySelectorAll('img,video,[style*=background-image]');
+      var hasMedia=false;
       for(var i=0;i<els.length;i++){
         var el=els[i];
         if(el.closest('aside,nav,header,footer,[role="navigation"]'))continue;
         var w=el.naturalWidth||el.videoWidth||el.clientWidth||0;
         var h=el.naturalHeight||el.videoHeight||el.clientHeight||0;
-        if(w>=80&&h>=80)return true;
+        if(w>=80&&h>=80){hasMedia=true;break;}
       }
-      return false;
+      if(!hasMedia)return false;
+      // 视频气泡先渲染封面 img，<video> 数秒后才挂上；封面已就绪但视频源未出现时继续等。
+      var vcs=document.querySelectorAll('[data-testid*="video"],[data-testid*="Video"]');
+      for(var j=0;j<vcs.length;j++){
+        var c=vcs[j];
+        if(c.closest('aside,nav,header,footer'))continue;
+        var v=c.querySelector('video');
+        var src=v?(v.currentSrc||v.src||''):'';
+        if(!src)return false;
+      }
+      return true;
     })()"""
     _HISTORY_MAPPED_JS = r"""(function(limit){
       var bubbles=[].slice.call(document.querySelectorAll(
@@ -1753,7 +1771,21 @@ class MuseEngine:
       if(!roots.length)roots=[document];
       function scan(root){
         if(!root||!root.querySelectorAll)return;
+        // 视频容器优先：muse 先把 testid 标成 ...-presentation-video，
+        // <video> 挂载前内部只有封面 img；用容器 testid 判定 kind=video，
+        // 并优先取 <video> 的真实地址，避免把封面图当 image 落盘。
+        root.querySelectorAll('[data-testid*="video"],[data-testid*="Video"]').forEach(function(c){
+          var v=c.querySelector('video');
+          var im=c.querySelector('img');
+          var src=v?(v.currentSrc||v.src||''):'';
+          if(!src&&im)src=im.currentSrc||im.src||'';
+          if(!src)return;
+          var el=v||im||c;
+          add(el,'video',src,v?(v.videoWidth||v.clientWidth):(im?(im.naturalWidth||im.clientWidth):c.clientWidth),
+              v?(v.videoHeight||v.clientHeight):(im?(im.naturalHeight||im.clientHeight):c.clientHeight));
+        });
         root.querySelectorAll('img,video,canvas').forEach(function(el){
+          if(el.closest('[data-testid*="video"],[data-testid*="Video"]'))return;
           var kind=el.tagName==='VIDEO'?'video':'image';
           var src=el.currentSrc||el.src||'';
           if(!src&&el.tagName==='IMG'&&el.srcset)src=el.srcset.split(',')[0].trim().split(' ')[0];
@@ -1762,6 +1794,7 @@ class MuseEngine:
               el.naturalHeight||el.videoHeight||el.clientHeight);
         });
         root.querySelectorAll('[style*=background-image]').forEach(function(el){
+          if(el.closest('[data-testid*="video"],[data-testid*="Video"]'))return;
           var m=(el.getAttribute('style')||'').match(/url\(["']?([^"')]+)["']?\)/);
           if(m)add(el,'image',m[1],el.clientWidth,el.clientHeight);
         });
@@ -2176,7 +2209,12 @@ class MuseEngine:
                 local.upload_dirs = list(getattr(local, "upload_dirs", None) or []) + [upload["dir"]]
         self._ensure_local().chat_att_baseline = len(self.attachments())
         base_agent, base_text, _ = self._poll_chat()
-        self._send(prompt)
+        log.info("[CHAT-SEND] 投递消息到 muse（main_chat=%s 账号=%s 附件=%s）: %s",
+                 main_chat, account_id, len(references or []), str(prompt)[:500])
+        send_result = self._send(prompt)
+        log.info("[CHAT-SEND] muse 发送按钮结果=%s（clicked/enter-sent 视为已提交）", send_result)
+        if send_result == "no-button":
+            log.warning("[CHAT-SEND] muse 未找到可用发送按钮，消息可能未提交")
 
         t_sent = time.time()
         deadline = t_sent + timeout
@@ -2210,7 +2248,10 @@ class MuseEngine:
                 break
 
         if not got_first:
+            log.warning("[CHAT-SEND] muse 等待助手首字超时（%.0fs），消息已提交但无回复",
+                        first_token_deadline - t_sent)
             raise MuseGenerationError("等待助手首字响应超时")
+        log.info("[CHAT-SEND] muse 已返回首字（等待 %.1fs）", time.time() - t_sent)
 
         # 2. 持续捕获增量文本
         while time.time() < deadline:

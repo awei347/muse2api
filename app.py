@@ -665,10 +665,13 @@ def admin_chat_stream(account_id: str | None, message: str, timeout: int, limit:
     """在选定账号的主聊里发送一条消息，产出 SSE 事件字典。"""
     q: queue.Queue = queue.Queue()
     stop_event = threading.Event()
+    log.info("[CHAT-SEND] 收到 /admin/chat/send 请求 account_id=%s 附件=%s 消息=%s",
+             account_id, len(references or []), str(message)[:500])
 
     def worker():
         leased = None
         slot_acquired = False
+        reply_chars = 0
         try:
             slot_acquired = GEN_LOCK.acquire(timeout=30)
             if not slot_acquired:
@@ -684,6 +687,7 @@ def admin_chat_stream(account_id: str | None, message: str, timeout: int, limit:
                 account_id=leased["id"], stop_event=stop_event, main_chat=True,
                 references=references
             ):
+                reply_chars += len(chunk or "")
                 q.put(("delta", chunk))
             engine.wait_new_chat_attachment(timeout=3.0)
             path = _admin_chat_page_path()
@@ -691,15 +695,22 @@ def admin_chat_stream(account_id: str | None, message: str, timeout: int, limit:
                                                 account_id=leased["id"])
             store.mark(leased["id"], True, "")
             _sync_cookies(leased["id"])
+            log.info("[CHAT-SEND] 发送成功 账号=%s 回复字符=%s 消息=%s",
+                     leased["id"], reply_chars, str(message)[:200])
             q.put(("done", {"account": _admin_chat_account_view(leased),
                             "messages": messages, "path": path}))
         except HTTPException as exc:
+            log.warning("[CHAT-SEND] 发送失败 HTTP %s: %s 消息=%s",
+                        exc.status_code, exc.detail, str(message)[:200])
             q.put(("error", exc))
         except MuseAuthError as exc:
+            log.warning("[CHAT-SEND] 发送失败 鉴权错误: %s 消息=%s", exc, str(message)[:200])
             if leased:
                 store.mark(leased["id"], False, str(exc))
             q.put(("error", exc))
         except Exception as exc:  # noqa: BLE001
+            log.warning("[CHAT-SEND] 发送失败 %s: %s 消息=%s",
+                        type(exc).__name__, exc, str(message)[:200])
             q.put(("error", exc))
         finally:
             try:

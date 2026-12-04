@@ -2818,6 +2818,8 @@ async function sendChat(){
   if (chatAccountId === 'default') { toast('请先在左侧选择具体账号', 'warn'); return; }
   const message = $('chatInput').value.trim();
   if (!message && !chatFiles.length) return;
+  console.log('[CHAT-DBG] sendChat 开始 accountId=' + chatAccountId
+    + ' 附件=' + chatFiles.length + ' 消息=' + message.slice(0, 500));
   chatBusy = true;
   const attached = chatFiles.slice();
   const images = attached.filter(f => f.kind === 'image').map(f => f.dataUrl);
@@ -2877,9 +2879,12 @@ async function sendChat(){
           box.scrollTop = box.scrollHeight;
         } else if (ev.type === 'done') {
           finished = true;
+          console.log('[CHAT-DBG] sendChat 成功 回复字符=' + answer.length
+            + ' 消息=' + message.slice(0, 200));
           if (Array.isArray(ev.messages) && ev.messages.length) renderChatHistory(ev.messages);
           $('chatStatus').textContent = '已回复 · 账号 ' + (ev.account.label || ev.account.id);
         } else if (ev.type === 'error') {
+          console.log('[CHAT-DBG] sendChat 服务端返回错误=' + (ev.message || '生成失败'));
           throw new Error(ev.message || '生成失败');
         }
       }
@@ -2887,6 +2892,8 @@ async function sendChat(){
     if (!finished) $('chatStatus').textContent = '连接已结束，可点「重载」确认最新记录';
   } catch (e) {
     const reason = timedOut ? '等待回复超时（10 分钟）' : e.message;
+    console.log('[CHAT-DBG] sendChat 失败 timedOut=' + timedOut + ' reason=' + reason
+      + ' 消息=' + message.slice(0, 200));
     if (attached.length) { chatFiles = attached.concat(chatFiles); renderChatAttachments(); }
     $('chatStatus').textContent = '';
     pending.textContent = answer ? answer + '\n（回复中断：' + reason + '）' : '发送失败：' + reason;
